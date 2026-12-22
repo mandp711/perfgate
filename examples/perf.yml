@@ -1,0 +1,48 @@
+# Copy to .github/workflows/perf.yml in your app's repo.
+name: perf
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write   # for the results comment
+
+concurrency:
+  group: perf-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  perfgate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          path: pr
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: main
+
+      - name: Build images
+        run: |
+          docker build -t app:main ./main
+          docker build -t app:pr ./pr
+
+      - uses: YOUR-ORG/perfgate@v1
+        with:
+          main-image: app:main
+          pr-image: app:pr
+          k6-script: pr/perf/search.js   # optional; omit to use the bundled /search test
+          trials: 10
+          threshold: 0.10
+          app-port: 8080
+          health-path: /health
+          cpus: "1"                      # pin each container so they don't fight for cores
+          k6-env: |
+            VUS=50
+            DURATION=30s

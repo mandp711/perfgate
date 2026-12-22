@@ -1,0 +1,52 @@
+# End-to-end check of perfgate itself using the demo app.
+name: selftest
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.9" }
+      - run: python -m unittest discover -s tests -v
+
+  e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: same           # identical code: must pass
+            main_work: 20000
+            pr_work: 20000
+            expect_fail: "false"
+          - case: regression     # PR does ~3x the work: must fail
+            main_work: 20000
+            pr_work: 60000
+            expect_fail: "true"
+    name: e2e (${{ matrix.case }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build demo images
+        run: |
+          docker build -t demo:main --build-arg WORK=${{ matrix.main_work }} demo
+          docker build -t demo:pr   --build-arg WORK=${{ matrix.pr_work }} demo
+      - id: gate
+        uses: ./
+        with:
+          main-image: demo:main
+          pr-image: demo:pr
+          trials: 6
+          cpus: "1"
+          comment: "false"
+          fail-on-regression: "false"
+          k6-env: |
+            VUS=20
+            DURATION=10s
+      - name: Check verdict
+        run: |
+          echo "fail=${{ steps.gate.outputs.fail }} change=${{ steps.gate.outputs.change }}"
+          test "${{ steps.gate.outputs.fail }}" = "${{ matrix.expect_fail }}"

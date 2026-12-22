@@ -1,0 +1,140 @@
+name: perfgate
+description: Load-test main vs PR Docker images with k6 and fail only on statistically significant, meaningful slowdowns.
+branding:
+  icon: activity
+  color: orange
+
+inputs:
+  main-image:
+    description: Docker image built from the base branch (the "before").
+    required: true
+  pr-image:
+    description: Docker image built from the PR branch (the "after").
+    required: true
+  k6-script:
+    description: k6 script to run. It must read __ENV.BASE_URL. Defaults to a 50-VU, 30s /search test.
+    default: ""
+  trials:
+    description: Trials per version (alternated main/PR).
+    default: "10"
+  warmup:
+    description: Discarded warm-up runs per version.
+    default: "1"
+  metric:
+    description: Latency statistic to compare (p95, p99, p90, med, avg).
+    default: p95
+  threshold:
+    description: Smallest slowdown worth failing on, as a fraction (0.10 = 10%).
+    default: "0.10"
+  alpha:
+    description: Significance level. The CI is (1 - alpha).
+    default: "0.05"
+  method:
+    description: Significance test - bootstrap, mannwhitney, or both.
+    default: bootstrap
+  app-port:
+    description: Port the app listens on inside the container.
+    default: "8080"
+  health-path:
+    description: Path polled until it returns 2xx before testing.
+    default: /health
+  cpus:
+    description: Optional docker --cpus limit for each app container.
+    default: ""
+  app-env:
+    description: Newline-separated KEY=VALUE env vars for both app containers.
+    default: ""
+  k6-env:
+    description: Newline-separated KEY=VALUE env vars passed to k6 (e.g. VUS=50, DURATION=30s).
+    default: ""
+  max-error-rate:
+    description: Fail if the PR's HTTP error rate exceeds this (fraction).
+    default: "0.01"
+  comment:
+    description: Post/update a PR comment with the results.
+    default: "true"
+  fail-on-regression:
+    description: Fail the job when a regression is detected.
+    default: "true"
+  github-token:
+    description: Token used to comment on the PR (needs pull-requests write).
+    default: ${{ github.token }}
+
+outputs:
+  fail:
+    description: '"true" if a regression (or error-rate failure) was detected.'
+    value: ${{ steps.compare.outputs.fail }}
+  change:
+    description: Relative change of the PR vs main, e.g. 0.18 for 18% slower.
+    value: ${{ steps.compare.outputs.change }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - uses: grafana/setup-k6-action@v1
+
+    - name: Run alternating k6 trials
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        PG_MAIN: ${{ inputs.main-image }}
+        PG_PR: ${{ inputs.pr-image }}
+        PG_SCRIPT: ${{ inputs.k6-script }}
+        PG_DEFAULT_SCRIPT: ${{ github.action_path }}/k6/search.js
+        PG_TRIALS: ${{ inputs.trials }}
+        PG_WARMUP: ${{ inputs.warmup }}
+        PG_METRIC: ${{ inputs.metric }}
+        PG_PORT: ${{ inputs.app-port }}
+        PG_HEALTH: ${{ inputs.health-path }}
+        PG_CPUS: ${{ inputs.cpus }}
+        PG_APP_ENV: ${{ inputs.app-env }}
+        PG_K6_ENV: ${{ inputs.k6-env }}
+        PG_MAX_ERR: ${{ inputs.max-error-rate }}
+      run: |
+        args=(run --main-image "$PG_MAIN" --pr-image "$PG_PR"
+              --k6-script "${PG_SCRIPT:-$PG_DEFAULT_SCRIPT}"
+              --trials "$PG_TRIALS" --warmup "$PG_WARMUP" --metric "$PG_METRIC"
+              --app-port "$PG_PORT" --health-path "$PG_HEALTH"
+              --max-error-rate "$PG_MAX_ERR" -o perfgate-results.json)
+        [ -n "$PG_CPUS" ] && args+=(--cpus "$PG_CPUS")
+        while IFS= read -r kv; do [ -n "$kv" ] && args+=(--env "$kv"); done <<< "$PG_APP_ENV"
+        while IFS= read -r kv; do [ -n "$kv" ] && args+=(--k6-env "$kv"); done <<< "$PG_K6_ENV"
+        python -m perfgate "${args[@]}"
+
+    - name: Compare
+      id: compare
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+      run: >
+        python -m perfgate compare perfgate-results.json --no-fail --out-dir perfgate-out
+        --threshold "${{ inputs.threshold }}" --alpha "${{ inputs.alpha }}"
+        --method "${{ inputs.method }}" --max-error-rate "${{ inputs.max-error-rate }}"
+
+    - name: Upload results and chart
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: perfgate-${{ github.run_attempt }}
+        path: |
+          perfgate-results.json
+          perfgate-out/
+
+    - name: Comment on PR
+      if: always() && inputs.comment == 'true' && github.event_name == 'pull_request' && steps.compare.outcome == 'success'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: python -m perfgate comment perfgate-out/comment.md || echo "::warning::could not post PR comment (fork PRs get a read-only token)"
+
+    - name: Gate
+      if: steps.compare.outputs.fail == 'true' && inputs.fail-on-regression == 'true'
+      shell: bash
+      run: |
+        echo "::error::perfgate: $(python -c 'import json;v=json.load(open("perfgate-out/verdict.json"));print(v["error_failure"] or v["reason"])')"
+        exit 1

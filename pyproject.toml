@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perfgate"
+version = "0.1.0"
+description = "Statistically sound performance regression gate for pull requests"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+perfgate = "perfgate.cli:main"
+
+[tool.setuptools]
+packages = ["perfgate"]
