@@ -1,0 +1,40 @@
+# Compare the PR demo app against main and fail on a meaningful slowdown.
+name: perf
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  perfgate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: main
+
+      - name: Build demo images
+        run: |
+          docker build -t app:main ./main/demo
+          docker build -t app:pr ./demo
+
+      - name: Run performance gate
+        uses: ./
+        with:
+          main-image: app:main
+          pr-image: app:pr
+          trials: 6
+          cpus: "1"
+          k6-env: |
+            VUS=20
+            DURATION=10s
